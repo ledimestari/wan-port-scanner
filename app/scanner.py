@@ -4,6 +4,7 @@
 
 import errno
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -97,50 +98,96 @@ def grab_banner(sock):
     return summarize_banner(data)
 
 
+def reason_name(code):
+    if code == "timeout":
+        return "timeout"
+    return errno.errorcode.get(code, str(code))
+
+
 def probe(address, family, port, timeout, want_banner):
-    """Returns (state, port, banner). State is open, closed or filtered."""
+    """Returns (state, port, banner, reason). State is open, closed or filtered."""
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
         try:
             code = sock.connect_ex((address, port))
+        except socket.timeout:
+            code = "timeout"
         except OSError as exc:
             code = exc.errno
             if code is None:
-                code = errno.ETIMEDOUT
+                code = "timeout"
+        # connect_ex with a timeout set reports a timeout as EAGAIN/EWOULDBLOCK
+        if code in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT):
+            code = "timeout"
         if code != 0:
             if code == errno.ECONNREFUSED:
-                return ("closed", port, "")
-            return ("filtered", port, "")
+                return ("closed", port, "", "ECONNREFUSED")
+            return ("filtered", port, "", reason_name(code))
         banner = ""
         if want_banner:
             banner = grab_banner(sock)
-        return ("open", port, banner)
+        return ("open", port, banner, "connected")
     finally:
         sock.close()
 
 
-def scan(address, family, ports, timeout, workers, banners):
+def scan(address, family, ports, timeout, workers, banners,
+         progress=None, progress_seconds=30.0, debug=None):
+    """progress(info) is called every progress_seconds and at the end.
+    debug(text) is called for every open/closed port and unusual errors."""
     started = time.time()
     counts = {"open": 0, "closed": 0, "filtered": 0}
+    reasons = {}
     open_ports = []
+    total = len(ports)
+    done = 0
+    stop = threading.Event()
+
+    def snapshot():
+        elapsed = time.time() - started
+        rate = done / elapsed if elapsed > 0 else 0.0
+        eta = (total - done) / rate if rate > 0 else None
+        return {
+            "done": done, "total": total, "elapsed_s": round(elapsed, 1),
+            "rate_per_s": round(rate, 1),
+            "eta_s": None if eta is None else round(eta),
+            "counts": dict(counts), "reasons": dict(reasons),
+        }
+
+    def reporter():
+        while not stop.wait(progress_seconds):
+            progress(snapshot())
 
     def task(port):
         return probe(address, family, port, timeout, banners)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for state, port, banner in pool.map(task, ports):
-            counts[state] += 1
-            if state == "open":
-                open_ports.append({
-                    "port": port,
-                    "service": service_name(port),
-                    "banner": banner,
-                })
+    if progress is not None and progress_seconds > 0:
+        threading.Thread(target=reporter, daemon=True).start()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for state, port, banner, reason in pool.map(task, ports):
+                counts[state] += 1
+                reasons[reason] = reasons.get(reason, 0) + 1
+                done += 1
+                if debug is not None and (state != "filtered" or reason != "timeout"):
+                    debug("port " + str(port) + " " + state + " (" + reason + ")" +
+                          (" banner=" + repr(banner) if banner else ""))
+                if state == "open":
+                    open_ports.append({
+                        "port": port,
+                        "service": service_name(port),
+                        "banner": banner,
+                    })
+    finally:
+        stop.set()
+    if progress is not None:
+        progress(snapshot())
     return {
         "address": address,
         "ports_scanned": len(ports),
         "duration_s": round(time.time() - started, 1),
         "counts": counts,
+        "reasons": reasons,
         "open": open_ports,
     }

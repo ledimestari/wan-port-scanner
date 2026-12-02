@@ -23,6 +23,10 @@ services:
       # Optional. Plain text POST on changes, for example an ntfy topic URL.
       NOTIFY_URL: ""
       HISTORY_KEEP: "500"
+      # info or debug. debug logs every open/closed port and HTTP requests.
+      LOG_LEVEL: "info"
+      # Seconds between progress lines in the log during a scan. 0 disables.
+      PROGRESS_SECONDS: "30"
     ports:
       # Safe default: only reachable from the machine itself.
       # To reach it from elsewhere, bind to a VPN or LAN address instead:
