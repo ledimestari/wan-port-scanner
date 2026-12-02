@@ -101,6 +101,8 @@ CONFIG = {
     "web_port": env_int("WEB_PORT", 8080),
     "history_keep": env_int("HISTORY_KEEP", 500),
     "data_dir": Path(env_text("DATA_DIR", "/data")),
+    "log_level": env_text("LOG_LEVEL", "info").lower(),
+    "progress_seconds": env_float("PROGRESS_SECONDS", 30),
 }
 
 LATEST_PATH = CONFIG["data_dir"] / "latest.json"
@@ -117,7 +119,7 @@ CSV_COLUMNS = [
 
 RUN_LOCK = threading.Lock()
 STATUS_LOCK = threading.Lock()
-STATUS = {"running": False, "current": "", "last_run": None, "next_run": None}
+STATUS = {"running": False, "current": "", "last_run": None, "next_run": None, "progress": None}
 
 
 # --------------------------------------------------------------- helpers
@@ -125,6 +127,39 @@ STATUS = {"running": False, "current": "", "last_run": None, "next_run": None}
 def log(message):
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     print(stamp + " " + message, flush=True)
+
+
+def debug(message):
+    if CONFIG["log_level"] == "debug":
+        log("DEBUG " + message)
+
+
+def duration_text(seconds):
+    if seconds is None:
+        return "?"
+    seconds = int(seconds)
+    return "%dh%02dm%02ds" % (seconds // 3600, seconds % 3600 // 60, seconds % 60)
+
+
+def worst_case_seconds(port_count):
+    """Every port silently dropped: each worker waits the full timeout."""
+    return port_count * CONFIG["timeout"] / max(CONFIG["workers"], 1)
+
+
+def check_data_dir():
+    """Log loudly if /data is not writable; otherwise a scan runs for an hour
+    and then fails when it tries to save."""
+    probe_path = CONFIG["data_dir"] / ".write-test"
+    try:
+        with open(probe_path, "w") as handle:
+            handle.write("ok")
+        probe_path.unlink()
+        return True
+    except OSError as exc:
+        log("ERROR data dir " + str(CONFIG["data_dir"]) + " is not writable by uid " +
+            str(os.getuid()) + ": " + str(exc) +
+            ". With a bind mount run: sudo chown 10001 ./wan-port-scanner-data")
+        return False
 
 
 def iso_now():
@@ -397,10 +432,26 @@ def scan_target(label, host, family_name, family, ports, ports_spec, prev, now):
     except OSError as exc:
         return failed_entry(label, host, family_name, prev, now, "cannot resolve " + host + ": " + str(exc))
 
-    set_status(current=label + " (" + family_name + ") " + address)
-    log("scanning " + label + " " + family_name + " " + address + " ports=" + ports_spec)
+    set_status(current=label + " (" + family_name + ") " + address, progress=None)
+    log("scanning " + label + " " + family_name + " " + host + " -> " + address +
+        " ports=" + ports_spec + " (" + str(len(ports)) + " ports, timeout=" +
+        str(CONFIG["timeout"]) + "s, workers=" + str(CONFIG["workers"]) +
+        ", worst case " + duration_text(worst_case_seconds(len(ports))) + ")")
+
+    def progress(info):
+        set_status(progress=info)
+        pct = 100.0 * info["done"] / max(info["total"], 1)
+        c = info["counts"]
+        log("progress " + label + " " + family_name + ": " + str(info["done"]) + "/" +
+            str(info["total"]) + " (" + ("%.1f" % pct) + "%) open=" + str(c["open"]) +
+            " closed=" + str(c["closed"]) + " filtered=" + str(c["filtered"]) +
+            " rate=" + str(info["rate_per_s"]) + "/s elapsed=" + duration_text(info["elapsed_s"]) +
+            " eta=" + duration_text(info["eta_s"]) + " reasons=" + json.dumps(info["reasons"]))
+
     try:
-        result = scanner.scan(address, family, ports, CONFIG["timeout"], CONFIG["workers"], CONFIG["banners"])
+        result = scanner.scan(address, family, ports, CONFIG["timeout"], CONFIG["workers"],
+                              CONFIG["banners"], progress=progress,
+                              progress_seconds=CONFIG["progress_seconds"], debug=debug)
     except OSError as exc:
         return failed_entry(label, host, family_name, prev, now, "scan failed: " + str(exc))
 
@@ -417,7 +468,11 @@ def scan_target(label, host, family_name, family, ports, ports_spec, prev, now):
     counts = result["counts"]
     log("done " + label + " " + family_name + ": open=" + str(counts["open"]) +
         " closed=" + str(counts["closed"]) + " filtered=" + str(counts["filtered"]) +
-        " in " + str(result["duration_s"]) + "s")
+        " in " + str(result["duration_s"]) + "s reasons=" + json.dumps(result["reasons"]))
+    if counts["open"] == 0 and counts["closed"] == 0:
+        log("note " + label + " " + family_name + ": every port timed out or errored. Either the " +
+            "router drops everything (normal), the scanner's own network blocks outbound, " +
+            "or the target banned this scanner's IP.")
     return entry, messages
 
 
@@ -451,6 +506,8 @@ def run_cycle(trigger, force_full=False):
         else:
             ports_spec = CONFIG["ports"]
         ports = scanner.parse_ports(ports_spec)
+        log("run start (" + trigger + "), " + ("full scan" if full else "regular scan") +
+            ", ports=" + ports_spec)
 
         targets = {}
         all_messages = []
@@ -476,6 +533,8 @@ def run_cycle(trigger, force_full=False):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         write_json(HISTORY_DIR / ("scan-" + stamp + ".json"), latest)
         prune_history()
+        log("run finished, results saved to " + str(CONFIG["data_dir"]) +
+            ", " + str(len(all_messages)) + " change message(s)")
 
         append_events([{"time": now, "text": m} for m in all_messages])
         if all_messages:
@@ -483,10 +542,12 @@ def run_cycle(trigger, force_full=False):
         return True
     except Exception as exc:  # keep the scheduler alive whatever happens
         log("run failed: " + repr(exc))
+        import traceback
+        log(traceback.format_exc().rstrip())
         append_events([{"time": now, "text": "run failed: " + repr(exc)}])
         return False
     finally:
-        set_status(running=False, current="", last_run=now)
+        set_status(running=False, current="", last_run=now, progress=None)
         RUN_LOCK.release()
 
 
@@ -496,6 +557,7 @@ def scheduler_loop():
         run_cycle("scheduled")
         next_at = time.time() + interval
         set_status(next_run=iso_at(next_at))
+        log("next scheduled run at " + iso_at(next_at))
         time.sleep(max(next_at - time.time(), 1))
 
 
@@ -505,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "wan-port-scanner"
 
     def log_message(self, fmt, *args):
-        pass
+        debug("http " + self.address_string() + " " + (fmt % args))
 
     def send_body(self, code, body, content_type):
         self.send_response(code)
@@ -568,6 +630,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "a scan is already running"})
             return
         force_full = "full=1" in query
+        log("manual scan requested by " + self.address_string() + (" (full)" if force_full else ""))
         worker = threading.Thread(target=run_cycle, args=("manual", force_full), daemon=True)
         worker.start()
         self.send_json(202, {"started": True, "full": force_full})
@@ -590,11 +653,24 @@ def main():
     except ValueError as exc:
         log("PORTS is invalid: " + str(exc))
         sys.exit(1)
-    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    check_data_dir()
+    try:
+        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log("ERROR cannot create " + str(HISTORY_DIR) + ": " + str(exc))
 
     targets_text = ", ".join(l + "=" + h for l, h in CONFIG["targets"])
     log("wan-port-scanner starting, targets: " + targets_text + ", every " +
         str(CONFIG["interval_minutes"]) + " min, web on port " + str(CONFIG["web_port"]))
+    regular = len(scanner.parse_ports(CONFIG["ports"]))
+    log("config: ports=" + CONFIG["ports"] + " (" + str(regular) + "), timeout=" +
+        str(CONFIG["timeout"]) + "s, workers=" + str(CONFIG["workers"]) + ", banners=" +
+        str(CONFIG["banners"]) + ", full_scan_hours=" + str(CONFIG["full_scan_hours"]) +
+        ", log_level=" + CONFIG["log_level"] + ", progress every " +
+        str(CONFIG["progress_seconds"]) + "s")
+    log("worst case per target and family: regular scan " +
+        duration_text(worst_case_seconds(regular)) + ", full scan " +
+        duration_text(worst_case_seconds(65535)))
 
     threading.Thread(target=scheduler_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", CONFIG["web_port"]), Handler)

@@ -63,6 +63,8 @@ is set, the very first run is a full scan, which takes a few minutes.
 | `NOTIFY_URL` | (empty) | Plain text POST on changes, for example `https://ntfy.sh/your-topic` |
 | `HISTORY_KEEP` | `500` | Number of past scans kept in `/data/history` |
 | `WEB_PORT` | `8080` | Port of the web page inside the container. The compose file publishes it on host port `8925`. |
+| `LOG_LEVEL` | `info` | `debug` also logs every open/closed port, unusual connect errors and HTTP requests |
+| `PROGRESS_SECONDS` | `30` | Seconds between progress lines (done/total, rate, ETA, error reasons) during a scan. `0` disables. |
 
 ## Web page and API
 
