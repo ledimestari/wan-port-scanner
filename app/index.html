@@ -1,0 +1,293 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wan-port-scanner</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #eef2f5;
+  --panel: #ffffff;
+  --ink: #18222d;
+  --muted: #5b6b7b;
+  --line: #d5dde4;
+  --open: #0f766e;
+  --new: #b45309;
+  --bad: #b42318;
+  --soft: #e3e9ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #131a21;
+    --panel: #1b242d;
+    --ink: #e4eaf0;
+    --muted: #93a3b3;
+    --line: #2b3742;
+    --open: #2dd4bf;
+    --new: #fbbf24;
+    --bad: #f87171;
+    --soft: #24303b;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; }
+h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+#status { color: var(--muted); flex: 1 1 240px; }
+button {
+  font: inherit; padding: 7px 14px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+}
+button:hover { border-color: var(--muted); }
+button:focus-visible { outline: 2px solid var(--open); outline-offset: 2px; }
+button:disabled { opacity: 0.5; cursor: default; }
+.target { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; }
+.target h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--muted); }
+.address { font-size: 28px; font-weight: 650; font-variant-numeric: tabular-nums; margin: 2px 0 6px; word-break: break-all; }
+.meta { color: var(--muted); font-size: 13px; }
+.error { margin-top: 10px; padding: 8px 12px; border-radius: 6px; background: var(--soft); color: var(--bad); }
+.changes { margin-top: 10px; font-size: 14px; }
+.ports { display: grid; gap: 1px; margin-top: 14px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.port { display: grid; grid-template-columns: 96px 1fr; gap: 12px; padding: 10px 14px; background: var(--panel); align-items: baseline; }
+.num { font-size: 22px; font-weight: 650; color: var(--open); font-variant-numeric: tabular-nums; }
+.port.unexpected .num { color: var(--bad); }
+.port.stale { opacity: 0.6; }
+.svc { font-weight: 600; }
+.banner { color: var(--muted); font-size: 13px; word-break: break-word; }
+.tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 99px; margin-left: 6px; background: var(--soft); }
+.tag.new { color: var(--new); }
+.tag.unexpected { color: var(--bad); }
+.tag.stale { color: var(--muted); }
+.none { margin-top: 14px; color: var(--muted); }
+section.events { margin-top: 28px; }
+section.events h2 { font-size: 16px; margin: 0 0 8px; }
+#events { list-style: none; margin: 0; padding: 0; }
+#events li { padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+#events time { color: var(--muted); margin-right: 10px; font-variant-numeric: tabular-nums; }
+.empty { color: var(--muted); }
+@media (max-width: 520px) {
+  .port { grid-template-columns: 70px 1fr; }
+  .address { font-size: 22px; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>wan-port-scanner</h1>
+    <span id="status">Loading</span>
+    <button id="scan" type="button">Scan now</button>
+    <button id="full" type="button">Full scan</button>
+  </header>
+  <main id="targets"></main>
+  <section class="events">
+    <h2>Recent changes</h2>
+    <ul id="events"></ul>
+  </section>
+</div>
+<script>
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) {
+    node.className = cls;
+  }
+  if (text !== undefined && text !== null) {
+    node.textContent = String(text);
+  }
+  return node;
+}
+
+function fmtTime(iso) {
+  if (!iso) {
+    return "never";
+  }
+  return new Date(iso).toLocaleString();
+}
+
+async function getJSON(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(url + " returned " + response.status);
+  }
+  return response.json();
+}
+
+function portsSpecText(spec) {
+  if (spec === "all") {
+    return "all ports";
+  }
+  if (spec === "common") {
+    return "common ports";
+  }
+  return "ports " + spec;
+}
+
+function renderPort(item) {
+  let cls = "port";
+  if (item.unexpected) {
+    cls += " unexpected";
+  }
+  if (item.stale) {
+    cls += " stale";
+  }
+  const row = el("div", cls);
+  row.appendChild(el("div", "num", item.port));
+  const info = el("div");
+  let service = item.service;
+  if (!service) {
+    service = "unknown service";
+  }
+  const title = el("div", "svc", service);
+  if (item.new) {
+    title.appendChild(el("span", "tag new", "new"));
+  }
+  if (item.unexpected) {
+    title.appendChild(el("span", "tag unexpected", "not expected"));
+  }
+  if (item.stale) {
+    title.appendChild(el("span", "tag stale", "seen in full scan " + fmtTime(item.last_seen)));
+  }
+  info.appendChild(title);
+  if (item.banner) {
+    info.appendChild(el("div", "banner", item.banner));
+  }
+  info.appendChild(el("div", "banner", "First seen " + fmtTime(item.first_seen)));
+  row.appendChild(info);
+  return row;
+}
+
+function renderTarget(target) {
+  const box = el("article", "target");
+  box.appendChild(el("h2", null, target.label + " (" + target.family + "), " + target.host));
+  let address = target.address;
+  if (!address) {
+    address = "not resolved";
+  }
+  box.appendChild(el("div", "address", address));
+
+  if (target.scanned_at) {
+    const counts = target.counts || {};
+    const parts = [
+      "Scanned " + fmtTime(target.scanned_at),
+      portsSpecText(target.ports_spec) + " (" + target.ports_scanned + ") in " + target.duration_s + " s",
+      (counts.closed || 0) + " closed, " + (counts.filtered || 0) + " no reply"
+    ];
+    box.appendChild(el("div", "meta", parts.join(". ")));
+  }
+
+  if (target.error) {
+    box.appendChild(el("div", "error", target.error + " (at " + fmtTime(target.error_at) + ")"));
+  }
+
+  const changes = target.changes || {};
+  const notes = [];
+  if (changes.address_from) {
+    notes.push("Address changed from " + changes.address_from);
+  }
+  if (changes.gone && changes.gone.length) {
+    notes.push("Closed since last scan: " + changes.gone.join(", "));
+  }
+  if (notes.length) {
+    box.appendChild(el("div", "changes", notes.join(". ")));
+  }
+
+  const open = target.open || [];
+  if (open.length) {
+    const list = el("div", "ports");
+    open.forEach(function (item) {
+      list.appendChild(renderPort(item));
+    });
+    box.appendChild(list);
+  } else if (target.scanned_at) {
+    box.appendChild(el("div", "none", "No open ports found."));
+  }
+  return box;
+}
+
+function renderStatus(status, latest) {
+  const node = document.getElementById("status");
+  const busy = Boolean(status.running);
+  document.getElementById("scan").disabled = busy;
+  document.getElementById("full").disabled = busy;
+  if (busy) {
+    let text = "Scanning";
+    if (status.current) {
+      text += " " + status.current;
+    }
+    node.textContent = text + "...";
+    return;
+  }
+  let text = "Last scan " + fmtTime(status.last_run || latest.generated);
+  if (status.next_run) {
+    text += ". Next " + fmtTime(status.next_run);
+  }
+  if (latest.last_full_scan) {
+    text += ". Last full scan " + fmtTime(latest.last_full_scan);
+  }
+  node.textContent = text + ".";
+}
+
+async function refresh() {
+  try {
+    const results = await Promise.all([
+      getJSON("/api/status"),
+      getJSON("/api/latest"),
+      getJSON("/api/events")
+    ]);
+    const status = results[0];
+    const latest = results[1];
+    const events = results[2];
+    renderStatus(status, latest);
+
+    const main = document.getElementById("targets");
+    main.replaceChildren();
+    const targets = latest.targets || {};
+    const keys = Object.keys(targets);
+    if (!keys.length) {
+      main.appendChild(el("p", "empty", "No results yet. The first scan starts when the container starts; use Scan now to run one immediately."));
+    }
+    keys.forEach(function (key) {
+      main.appendChild(renderTarget(targets[key]));
+    });
+
+    const list = document.getElementById("events");
+    list.replaceChildren();
+    if (!events.length) {
+      list.appendChild(el("li", "empty", "Nothing has changed yet."));
+    }
+    events.forEach(function (event) {
+      const li = el("li");
+      li.appendChild(el("time", null, fmtTime(event.time)));
+      li.appendChild(document.createTextNode(event.text));
+      list.appendChild(li);
+    });
+  } catch (err) {
+    document.getElementById("status").textContent = "Cannot reach wan-port-scanner: " + err.message;
+  }
+}
+
+async function startScan(full) {
+  let url = "/api/scan";
+  if (full) {
+    url += "?full=1";
+  }
+  await fetch(url, { method: "POST" });
+  setTimeout(refresh, 500);
+}
+
+document.getElementById("scan").addEventListener("click", function () { startScan(false); });
+document.getElementById("full").addEventListener("click", function () { startScan(true); });
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

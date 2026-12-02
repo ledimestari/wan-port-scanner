@@ -1,0 +1,35 @@
+services:
+  wan-port-scanner:
+    build: .
+    image: wan-port-scanner:latest
+    container_name: wan-port-scanner
+    restart: unless-stopped
+    environment:
+      # What to scan: your home DDNS hostname or static WAN IP.
+      # Format: label=host, several separated by commas.
+      TARGETS: "home=myhome.example.net"
+      # 4, 6 or both. IPv6 needs network_mode: host (see README).
+      FAMILIES: "4"
+      # Regular scans: common, all, or a list like 22,80,443,8000-8100
+      PORTS: "common"
+      INTERVAL_MINUTES: "360"
+      # Full 1-65535 scan when the last one is older than this. 0 disables.
+      FULL_SCAN_INTERVAL_HOURS: "168"
+      TIMEOUT: "1.0"
+      WORKERS: "200"
+      BANNERS: "yes"
+      # Ports you have opened on purpose. Anything else is flagged.
+      EXPECTED_PORTS: ""
+      # Optional. Plain text POST on changes, for example an ntfy topic URL.
+      NOTIFY_URL: ""
+      HISTORY_KEEP: "500"
+    ports:
+      # Safe default: only reachable from the machine itself.
+      # To reach it from elsewhere, bind to a VPN or LAN address instead:
+      # - "10.8.0.2:8925:8080"
+      - "127.0.0.1:8925:8080"
+    volumes:
+      - wan-port-scanner-data:/data
+
+volumes:
+  wan-port-scanner-data:
